@@ -25,7 +25,6 @@ permissions:
   contents: write # gh release create
 
 env:
-  GRAALVM_URL: https://gds.oracle.com/download/graal/25i/latest/graalvm-jdk-25i-25_linux-aarch64_bin.tar.gz
   WORKDIR: ${{ github.workspace }}/work
   GH_TOKEN: ${{ github.token }}
 
@@ -35,7 +34,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Resolve Temurin version from DEPS
       id: version
@@ -87,11 +86,17 @@ jobs:
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential zlib1g-dev
         mkdir -p "$WORKDIR/graalvm"
-        # Rolling "25i latest" (what Chromium uses); the resolved file name is
-        # recorded in the release notes.
-        url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$GRAALVM_URL")
+        # DEPS doesn't pin GraalVM: graalvm.py downloads Oracle's rolling
+        # "<major>i/latest" release. Take that URL from the fetched graalvm.py
+        # (so major bumps follow upstream) and switch it to aarch64. The
+        # resolved file name is recorded in the release notes.
+        graalvm_url=$(cd "$WORKDIR/chromium/build/3pp_common" && python3 -c \
+          'import graalvm; print(graalvm._GRAALVM_URL)')
+        [[ "$graalvm_url" == *_linux-x64_bin.tar.gz ]]
+        graalvm_url=${graalvm_url/_linux-x64_bin/_linux-aarch64_bin}
+        url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$graalvm_url")
         echo "GRAALVM_FILE=$(basename "${url%%\?*}")" >> $GITHUB_ENV
-        curl -fsSL "$GRAALVM_URL" | tar -xz -C "$WORKDIR/graalvm"
+        curl -fsSL "$graalvm_url" | tar -xz -C "$WORKDIR/graalvm"
         home=$(dirname "$(dirname "$(ls "$WORKDIR"/graalvm/*/bin/native-image)")")
         # graalvm.ensure_graalvm() uses this instead of its linux-x64 download.
         echo "GRAALVM_HOME=$home" >> $GITHUB_ENV

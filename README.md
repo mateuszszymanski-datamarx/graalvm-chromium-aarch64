@@ -20,8 +20,10 @@ Development use only: the result goes into local Lima builds, never release buil
 3. Applies `scripts/patch_for_aarch64.py`, which makes two asserted edits:
    - `3pp.py`: adds the `linux-aarch64` Temurin download.
    - `graalvm.py`: stops adding the x86-only `-march=x86-64-v2 -H:CPUFeatures=AVX,…` flags.
-4. Installs gcc and zlib, plus Oracle GraalVM 25i for linux-aarch64 (the same rolling release
-   Chromium uses). Sets `GRAALVM_HOME` so `graalvm.py` skips its linux-x64 download.
+4. Installs gcc and zlib, plus Oracle GraalVM for linux-aarch64. DEPS doesn't pin GraalVM;
+   Chromium uses Oracle's rolling `<major>i/latest` release. The workflow takes that URL from the
+   fetched `graalvm.py` and switches `linux-x64` to `linux-aarch64`. Sets `GRAALVM_HOME` so
+   `graalvm.py` skips its own linux-x64 download.
 5. Runs `3pp.py checkout` and `install`. These run the same tracing, PGO and smoke tests as
    upstream; the smoke tests compare `javac`/`javap`/`jdeps` output with the JDK's own tools.
 6. Publishes `jdk-tools-graalvm-<temurin>-linux-aarch64.tar.xz` and its `.sha256` as release
