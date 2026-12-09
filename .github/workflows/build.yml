@@ -1,0 +1,151 @@
+name: Build jdk-tools-graalvm for Linux arm64
+run-name: "jdk-tools-graalvm linux-aarch64 for Chromium ${{ inputs.chromiumTag }}"
+
+# Chromium's JDK package ships bin/jdk-tools-graalvm (a GraalVM native-image of
+# javac/javap/jdeps, see //third_party/jdk/3pp/3pp.py) only for linux-amd64.
+# This runs the same 3pp script natively on arm64, for the Temurin release the
+# given Chromium tag pins in DEPS, and publishes the binary as a release named
+# after that Temurin tag (e.g. jdk-25.0.5.1+2). native-image can't cross-compile.
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromiumTag:
+        description: "Chromium tag whose DEPS jdk_version to build for (e.g. 160.0.8195.7)"
+        required: true
+      force:
+        description: "Rebuild and replace the release even if it already exists"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-jdk-tools-graalvm
+
+permissions:
+  contents: write # gh release create
+
+env:
+  GRAALVM_URL: https://gds.oracle.com/download/graal/25i/latest/graalvm-jdk-25i-25_linux-aarch64_bin.tar.gz
+  WORKDIR: ${{ github.workspace }}/work
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    name: jdk-tools-graalvm linux-aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Resolve Temurin version from DEPS
+      id: version
+      shell: bash
+      env:
+        CHROMIUM_TAG: ${{ inputs.chromiumTag }}
+        FORCE: ${{ inputs.force }}
+      run: |
+        set -euxo pipefail
+        tag=$(echo "$CHROMIUM_TAG" | xargs)
+        [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        # e.g. 'jdk_version': 'version:2@jdk-25.0.5.1+2.44c1d2b856.cr0'
+        temurin=$(curl -fsSL "https://chromium.googlesource.com/chromium/src/+/refs/tags/${tag}/DEPS?format=TEXT" \
+          | base64 -d | sed -n "s/.*'jdk_version': 'version:[0-9]*@\(jdk-[0-9.]*+[0-9]*\)\..*/\1/p")
+        [[ "$temurin" =~ ^jdk-[0-9.]+\+[0-9]+$ ]]
+
+        if gh release view "$temurin" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != true ]; then
+          needed=false
+        else
+          needed=true
+        fi
+        echo "chromium_tag=$tag" >> $GITHUB_OUTPUT
+        echo "temurin=$temurin" >> $GITHUB_OUTPUT
+        echo "needed=$needed" >> $GITHUB_OUTPUT
+        echo "Chromium $tag, Temurin $temurin, build needed: $needed" >> $GITHUB_STEP_SUMMARY
+
+    - name: Fetch Chromium's 3pp scripts
+      if: steps.version.outputs.needed == 'true'
+      shell: bash
+      env:
+        CHROMIUM_TAG: ${{ steps.version.outputs.chromium_tag }}
+      run: |
+        set -euxo pipefail
+        rm -rf "$WORKDIR" && mkdir -p "$WORKDIR/chromium"
+        # 3pp.py finds build/3pp_common by walking up, so mirror the tree layout.
+        for dir in build/3pp_common third_party/jdk/3pp; do
+          mkdir -p "$WORKDIR/chromium/$dir"
+          curl -fsSL "https://chromium.googlesource.com/chromium/src/+archive/refs/tags/${CHROMIUM_TAG}/${dir}.tar.gz" \
+            | tar -xz -C "$WORKDIR/chromium/$dir"
+        done
+        python3 scripts/patch_for_aarch64.py "$WORKDIR/chromium"
+
+    - name: Install native-image toolchain and GraalVM
+      if: steps.version.outputs.needed == 'true'
+      shell: bash
+      run: |
+        set -euxo pipefail
+        # native-image links with the host gcc against glibc/zlib.
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential zlib1g-dev
+        mkdir -p "$WORKDIR/graalvm"
+        # Rolling "25i latest" (what Chromium uses); the resolved file name is
+        # recorded in the release notes.
+        url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$GRAALVM_URL")
+        echo "GRAALVM_FILE=$(basename "${url%%\?*}")" >> $GITHUB_ENV
+        curl -fsSL "$GRAALVM_URL" | tar -xz -C "$WORKDIR/graalvm"
+        home=$(dirname "$(dirname "$(ls "$WORKDIR"/graalvm/*/bin/native-image)")")
+        # graalvm.ensure_graalvm() uses this instead of its linux-x64 download.
+        echo "GRAALVM_HOME=$home" >> $GITHUB_ENV
+
+    - name: Build jdk-tools-graalvm
+      if: steps.version.outputs.needed == 'true'
+      shell: bash
+      env:
+        _3PP_PLATFORM: linux-aarch64
+        # common.py strips a trailing ".<deps hash>" from the version.
+        _3PP_VERSION: ${{ steps.version.outputs.temurin }}.gha
+      run: |
+        set -euxo pipefail
+        script="$WORKDIR/chromium/third_party/jdk/3pp/3pp.py"
+        # What `3pp.py local-test` does, minus `latest` (which would pick the
+        # newest Temurin rather than the one DEPS pins).
+        python3 "$script" checkout "$WORKDIR/checkout"
+        cd "$WORKDIR/checkout"
+        python3 "$script" install "$WORKDIR/out" UNUSED-DEPS-DIR
+
+    - name: Verify and package
+      if: steps.version.outputs.needed == 'true'
+      id: package
+      shell: bash
+      env:
+        TEMURIN: ${{ steps.version.outputs.temurin }}
+      run: |
+        set -euxo pipefail
+        bin="$WORKDIR/out/bin/jdk-tools-graalvm"
+        file "$bin" | grep -q 'ARM aarch64'
+        # 3pp.py already smoke-tested javac/javap/jdeps against the JDK's own.
+        "$bin" javac -version
+        echo "Highest glibc symbol needed: $(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)" >> $GITHUB_STEP_SUMMARY
+
+        asset="jdk-tools-graalvm-${TEMURIN}-linux-aarch64.tar.xz"
+        mkdir -p "$WORKDIR/dist"
+        tar -C "$WORKDIR/out" -cJf "$WORKDIR/dist/$asset" bin/jdk-tools-graalvm
+        (cd "$WORKDIR/dist" && sha256sum "$asset" > "$asset.sha256")
+        echo "asset=$asset" >> $GITHUB_OUTPUT
+        cat "$WORKDIR/dist/$asset.sha256" >> $GITHUB_STEP_SUMMARY
+
+    - name: Publish release
+      if: steps.version.outputs.needed == 'true'
+      shell: bash
+      env:
+        TEMURIN: ${{ steps.version.outputs.temurin }}
+        CHROMIUM_TAG: ${{ steps.version.outputs.chromium_tag }}
+        ASSET: ${{ steps.package.outputs.asset }}
+      run: |
+        set -euxo pipefail
+        notes="bin/jdk-tools-graalvm for Temurin ${TEMURIN} on linux-aarch64.
+        Built from Chromium ${CHROMIUM_TAG}'s third_party/jdk/3pp with ${GRAALVM_FILE}.
+        Extract into the matching Temurin aarch64 JDK; it reads ../lib/modules."
+        gh release delete "$TEMURIN" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+        gh release create "$TEMURIN" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          --title "jdk-tools-graalvm $TEMURIN (linux-aarch64)" --notes "$notes" \
+          "$WORKDIR/dist/$ASSET" "$WORKDIR/dist/$ASSET.sha256"
